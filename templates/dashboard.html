@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Dashboard · Northstar{% endblock %}
+{% block content %}
+<div class="dashboard-icon">✦</div>
+<div class="welcome-tag">YOU'RE SIGNED IN</div>
+<h2 class="dashboard-title">Hello, {{ name }}.</h2>
+<p class="dashboard-copy">Welcome to your Northstar workspace. Your Flask login flow is working.</p>
+<div class="account-card">
+  <span class="muted-small">SIGNED IN AS</span>
+  <strong>{{ email }}</strong>
+  <span class="status"><i></i> Session active</span>
+</div>
+<form method="POST" action="{{ url_for('logout') }}">
+  <button class="primary-button" type="submit">Sign out <span>→</span></button>
+</form>
+{% endblock %}

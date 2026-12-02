@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}Northstar{% endblock %}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <main class="page-shell">
+    <section class="visual-panel">
+      <div class="brand"><span class="brand-mark">N</span><span>northstar</span></div>
+      <div class="visual-copy">
+        <div class="eyebrow"><span class="eyebrow-dot"></span> YOUR WORKSPACE, IN FOCUS</div>
+        <h1>Make room for<br><em>great work.</em></h1>
+        <p>A calmer place to plan, build, and move your best ideas forward.</p>
+      </div>
+      <div class="visual-footer">
+        <div class="avatar-stack"><span>AK</span><span>JM</span><span>RS</span><b>+2k</b></div>
+        <span>Good things happen when we work together.</span>
+      </div>
+      <div class="orb orb-one"></div><div class="orb orb-two"></div>
+      <div class="grid-pattern"></div>
+    </section>
+    <section class="form-panel">
+      <div class="mobile-brand"><span class="brand-mark">N</span><span>northstar</span></div>
+      <div class="form-wrap">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% if messages %}
+            {% for category, message in messages %}
+              <div class="flash {{ category }}">{{ message }}</div>
+            {% endfor %}
+          {% endif %}
+        {% endwith %}
+        {% block content %}{% endblock %}
+      </div>
+      <div class="form-footer"><span>© 2026 Northstar Workspace</span><a href="mailto:support@example.com">Need help?</a></div>
+    </section>
+  </main>
+</body>
+</html>
