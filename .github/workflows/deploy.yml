@@ -83,6 +83,13 @@ jobs:
           ROLLBACK_INPUT: ${{ inputs.rollback_tag }}
         run: |
           set -euo pipefail
+          for var_name in ACR_NAME AZURE_RESOURCE_GROUP AZURE_WEBAPP_NAME; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "::error::Required GitHub repository secret '${var_name}' is missing or empty."
+              exit 1
+            fi
+          done
+
           ACR_LOGIN_SERVER="${ACR_NAME}.azurecr.io"
           echo "ACR_LOGIN_SERVER=${ACR_LOGIN_SERVER}" >> "$GITHUB_ENV"
 
@@ -90,6 +97,10 @@ jobs:
             --name "$AZURE_WEBAPP_NAME" \
             --resource-group "$AZURE_RESOURCE_GROUP" \
             --query "defaultHostName" -o tsv)
+          if [[ -z "$APP_HOSTNAME" ]]; then
+            echo "::error::Could not resolve defaultHostName for Web App '${AZURE_WEBAPP_NAME}' in resource group '${AZURE_RESOURCE_GROUP}'."
+            exit 1
+          fi
           echo "APP_HOSTNAME=${APP_HOSTNAME}" >> "$GITHUB_ENV"
 
           # Capture currently running container image before deploying changes
