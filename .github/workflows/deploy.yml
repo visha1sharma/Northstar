@@ -1,0 +1,310 @@
+name: Deploy to Azure App Service
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      rollback_tag:
+        description: 'Optional ACR image tag (commit SHA or "stable") to manually roll back to'
+        required: false
+        type: string
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: northstar-login
+  APP_PORT: "8000"
+
+jobs:
+  validate:
+    name: Validate & Smoke Test
+    if: ${{ !inputs.rollback_tag }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify syntax and /health endpoint
+        env:
+          DATABASE_PATH: /tmp/ci_test_users.db
+          SECRET_KEY: ci-smoke-test-secret-key
+        run: |
+          python -m py_compile app.py
+          python -c "
+          import app as flask_app
+          client = flask_app.app.test_client()
+          health = client.get('/health')
+          assert health.status_code == 200, f'Unexpected /health status: {health.status_code}'
+          assert health.get_json() == {'status': 'healthy'}, f'Unexpected /health body: {health.get_json()}'
+          login = client.get('/login')
+          assert login.status_code == 200, f'Unexpected /login status: {login.status_code}'
+          print('Smoke test passed')
+          "
+
+  deploy:
+    name: Build, Deploy & Verify (with Rollback)
+    needs: validate
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.rollback_tag != '') || needs.validate.result == 'success' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        if: ${{ !inputs.rollback_tag }}
+        uses: actions/checkout@v4
+
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Resolve image tags and previous stable version
+        id: resolve
+        env:
+          ACR_NAME: ${{ secrets.ACR_NAME }}
+          AZURE_RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          AZURE_WEBAPP_NAME: ${{ secrets.AZURE_WEBAPP_NAME }}
+          ROLLBACK_INPUT: ${{ inputs.rollback_tag }}
+        run: |
+          set -euo pipefail
+          ACR_LOGIN_SERVER="${ACR_NAME}.azurecr.io"
+          echo "ACR_LOGIN_SERVER=${ACR_LOGIN_SERVER}" >> "$GITHUB_ENV"
+
+          APP_HOSTNAME=$(az webapp show \
+            --name "$AZURE_WEBAPP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "defaultHostName" -o tsv)
+          echo "APP_HOSTNAME=${APP_HOSTNAME}" >> "$GITHUB_ENV"
+
+          # Capture currently running container image before deploying changes
+          LINUX_FX=$(az webapp config show \
+            --name "$AZURE_WEBAPP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "linuxFxVersion" -o tsv || true)
+
+          CURRENT_IMAGE=""
+          if [[ "$LINUX_FX" == DOCKER\|* ]]; then
+            CURRENT_IMAGE="${LINUX_FX#DOCKER|}"
+          else
+            CUSTOM_IMG=$(az webapp config container show \
+              --name "$AZURE_WEBAPP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --query "[?name=='DOCKER_CUSTOM_IMAGE_NAME'].value | [0]" -o tsv || true)
+            if [[ -n "$CUSTOM_IMG" && "$CUSTOM_IMG" != "null" ]]; then
+              CURRENT_IMAGE="${CUSTOM_IMG#DOCKER|}"
+            fi
+          fi
+
+          # Check if a :stable tag exists in ACR as a fallback rollback target
+          STABLE_IMAGE="${ACR_LOGIN_SERVER}/${IMAGE_NAME}:stable"
+          STABLE_EXISTS=$(az acr repository show-tags \
+            --name "$ACR_NAME" \
+            --repository "$IMAGE_NAME" \
+            --query "[?@=='stable'] | length(@)" -o tsv 2>/dev/null || echo "0")
+
+          if [[ -n "$ROLLBACK_INPUT" ]]; then
+            TARGET_TAG="$ROLLBACK_INPUT"
+            TARGET_EXISTS=$(az acr repository show-tags \
+              --name "$ACR_NAME" \
+              --repository "$IMAGE_NAME" \
+              --query "[?@=='${TARGET_TAG}'] | length(@)" -o tsv 2>/dev/null || echo "0")
+            if [[ "$TARGET_EXISTS" == "0" ]]; then
+              echo "::error::Requested rollback tag '${TARGET_TAG}' was not found in ACR repository '${IMAGE_NAME}'."
+              exit 1
+            fi
+          else
+            TARGET_TAG="${GITHUB_SHA}"
+          fi
+
+          TARGET_IMAGE="${ACR_LOGIN_SERVER}/${IMAGE_NAME}:${TARGET_TAG}"
+          echo "TARGET_IMAGE=${TARGET_IMAGE}" >> "$GITHUB_ENV"
+
+          ROLLBACK_IMAGE=""
+          if [[ -n "$CURRENT_IMAGE" && "$CURRENT_IMAGE" != "$TARGET_IMAGE" ]]; then
+            ROLLBACK_IMAGE="$CURRENT_IMAGE"
+          elif [[ "$STABLE_EXISTS" != "0" && "$STABLE_IMAGE" != "$TARGET_IMAGE" ]]; then
+            ROLLBACK_IMAGE="$STABLE_IMAGE"
+          fi
+          echo "ROLLBACK_IMAGE=${ROLLBACK_IMAGE}" >> "$GITHUB_ENV"
+
+          echo "Target image: ${TARGET_IMAGE}"
+          echo "Previous stable rollback image: ${ROLLBACK_IMAGE:-<none>}"
+
+      - name: Build and push Docker image to ACR
+        if: ${{ !inputs.rollback_tag }}
+        env:
+          ACR_NAME: ${{ secrets.ACR_NAME }}
+        run: |
+          set -euo pipefail
+          az acr login --name "$ACR_NAME"
+          docker build -t "$TARGET_IMAGE" .
+          docker push "$TARGET_IMAGE"
+
+      - name: Deploy container image to Azure App Service
+        id: deploy_webapp
+        env:
+          AZURE_RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          AZURE_WEBAPP_NAME: ${{ secrets.AZURE_WEBAPP_NAME }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          az webapp config appsettings set \
+            --name "$AZURE_WEBAPP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --settings WEBSITES_PORT="$APP_PORT" \
+            --output none
+
+          CONTAINER_ARGS=(
+            --name "$AZURE_WEBAPP_NAME"
+            --resource-group "$AZURE_RESOURCE_GROUP"
+            --container-image-name "$TARGET_IMAGE"
+            --container-registry-url "https://${ACR_LOGIN_SERVER}"
+          )
+          if [[ -n "${ACR_USERNAME:-}" && -n "${ACR_PASSWORD:-}" ]]; then
+            CONTAINER_ARGS+=(
+              --container-registry-user "$ACR_USERNAME"
+              --container-registry-password "$ACR_PASSWORD"
+            )
+          fi
+
+          az webapp config container set "${CONTAINER_ARGS[@]}" --output none
+          az webapp restart --name "$AZURE_WEBAPP_NAME" --resource-group "$AZURE_RESOURCE_GROUP"
+
+      - name: Verify deployment health check
+        id: health_check
+        run: |
+          set -euo pipefail
+          HEALTH_URL="https://${APP_HOSTNAME}/health"
+          echo "Waiting for container startup before checking ${HEALTH_URL}..."
+          sleep 15
+
+          MAX_ATTEMPTS=24
+          SLEEP_SECONDS=10
+
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            RESPONSE=$(curl -sS --max-time 10 -w "\n%{http_code}" "$HEALTH_URL" || true)
+            HTTP_CODE=$(printf '%s' "$RESPONSE" | tail -n1)
+            BODY=$(printf '%s' "$RESPONSE" | sed '$d')
+
+            echo "Attempt ${attempt}/${MAX_ATTEMPTS}: HTTP ${HTTP_CODE} | Body: ${BODY}"
+
+            if [[ "$HTTP_CODE" == "200" ]] && echo "$BODY" | grep -q '"healthy"'; then
+              echo "Health check passed!"
+              exit 0
+            fi
+
+            sleep "$SLEEP_SECONDS"
+          done
+
+          echo "::error::Health check failed after ${MAX_ATTEMPTS} attempts at ${HEALTH_URL}."
+          exit 1
+
+      - name: Roll back to previous stable version
+        if: ${{ failure() && !inputs.rollback_tag && (steps.deploy_webapp.outcome == 'success' || steps.deploy_webapp.outcome == 'failure') }}
+        env:
+          AZURE_RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          AZURE_WEBAPP_NAME: ${{ secrets.AZURE_WEBAPP_NAME }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ROLLBACK_IMAGE:-}" ]]; then
+            echo "::error::Deployment failed and no previous stable image is available to roll back to."
+            exit 1
+          fi
+
+          echo "::warning::Deployment of ${TARGET_IMAGE} failed. Rolling back to ${ROLLBACK_IMAGE}..."
+
+          CONTAINER_ARGS=(
+            --name "$AZURE_WEBAPP_NAME"
+            --resource-group "$AZURE_RESOURCE_GROUP"
+            --container-image-name "$ROLLBACK_IMAGE"
+            --container-registry-url "https://${ACR_LOGIN_SERVER}"
+          )
+          if [[ -n "${ACR_USERNAME:-}" && -n "${ACR_PASSWORD:-}" ]]; then
+            CONTAINER_ARGS+=(
+              --container-registry-user "$ACR_USERNAME"
+              --container-registry-password "$ACR_PASSWORD"
+            )
+          fi
+
+          az webapp config container set "${CONTAINER_ARGS[@]}" --output none
+          az webapp restart --name "$AZURE_WEBAPP_NAME" --resource-group "$AZURE_RESOURCE_GROUP"
+
+          HEALTH_URL="https://${APP_HOSTNAME}/health"
+          echo "Waiting for rolled-back container to pass ${HEALTH_URL}..."
+          sleep 15
+
+          MAX_ATTEMPTS=24
+          SLEEP_SECONDS=10
+          ROLLBACK_HEALTHY="false"
+
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            RESPONSE=$(curl -sS --max-time 10 -w "\n%{http_code}" "$HEALTH_URL" || true)
+            HTTP_CODE=$(printf '%s' "$RESPONSE" | tail -n1)
+            BODY=$(printf '%s' "$RESPONSE" | sed '$d')
+            echo "Rollback check ${attempt}/${MAX_ATTEMPTS}: HTTP ${HTTP_CODE} | Body: ${BODY}"
+
+            if [[ "$HTTP_CODE" == "200" ]] && echo "$BODY" | grep -q '"healthy"'; then
+              ROLLBACK_HEALTHY="true"
+              break
+            fi
+
+            sleep "$SLEEP_SECONDS"
+          done
+
+          {
+            echo "### Deployment Failed — Automatic Rollback Triggered"
+            echo "- **Failed image:** \`${TARGET_IMAGE}\`"
+            echo "- **Rolled back to:** \`${ROLLBACK_IMAGE}\`"
+            echo "- **Rollback health check:** $( [[ "$ROLLBACK_HEALTHY" == "true" ]] && echo "Passed" || echo "Failed" )"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$ROLLBACK_HEALTHY" != "true" ]]; then
+            echo "::error::Rollback to ${ROLLBACK_IMAGE} completed, but /health still failed."
+            exit 1
+          fi
+
+          echo "Rollback to ${ROLLBACK_IMAGE} succeeded and app is healthy."
+
+      - name: Promote image to stable tag and publish summary
+        if: ${{ success() }}
+        env:
+          ACR_NAME: ${{ secrets.ACR_NAME }}
+          ROLLBACK_INPUT: ${{ inputs.rollback_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ROLLBACK_INPUT" ]]; then
+            STABLE_IMAGE="${ACR_LOGIN_SERVER}/${IMAGE_NAME}:stable"
+            docker tag "$TARGET_IMAGE" "$STABLE_IMAGE"
+            docker push "$STABLE_IMAGE"
+            {
+              echo "### Deployment Succeeded"
+              echo "- **Deployed image:** \`${TARGET_IMAGE}\`"
+              echo "- **Promoted tag:** \`${STABLE_IMAGE}\`"
+              echo "- **App URL:** https://${APP_HOSTNAME}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Manual Rollback Succeeded"
+              echo "- **Restored image:** \`${TARGET_IMAGE}\`"
+              echo "- **App URL:** https://${APP_HOSTNAME}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
