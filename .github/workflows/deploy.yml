@@ -1,4 +1,4 @@
-name: Deploy to Azure App Service
+name: Deploy to Azure Container Apps
 
 on:
   push:
@@ -20,7 +20,6 @@ permissions:
 
 env:
   IMAGE_NAME: northstar-login
-  APP_PORT: "8000"
 
 jobs:
   validate:
@@ -74,16 +73,22 @@ jobs:
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
+      - name: Ensure Azure Container Apps CLI extension
+        run: |
+          set -euo pipefail
+          az config set extension.use_dynamic_install=yes_without_prompt
+          az extension add --name containerapp --upgrade --yes
+
       - name: Resolve image tags and previous stable version
         id: resolve
         env:
           ACR_NAME: ${{ secrets.ACR_NAME }}
           AZURE_RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
-          AZURE_WEBAPP_NAME: ${{ secrets.AZURE_WEBAPP_NAME }}
+          AZURE_CONTAINERAPP_NAME: ${{ secrets.AZURE_CONTAINERAPP_NAME }}
           ROLLBACK_INPUT: ${{ inputs.rollback_tag }}
         run: |
           set -euo pipefail
-          for var_name in ACR_NAME AZURE_RESOURCE_GROUP AZURE_WEBAPP_NAME; do
+          for var_name in ACR_NAME AZURE_RESOURCE_GROUP AZURE_CONTAINERAPP_NAME; do
             if [[ -z "${!var_name:-}" ]]; then
               echo "::error::Required GitHub repository secret '${var_name}' is missing or empty."
               exit 1
@@ -93,36 +98,27 @@ jobs:
           ACR_LOGIN_SERVER="${ACR_NAME}.azurecr.io"
           echo "ACR_LOGIN_SERVER=${ACR_LOGIN_SERVER}" >> "$GITHUB_ENV"
 
-          APP_HOSTNAME=$(az webapp show \
-            --name "$AZURE_WEBAPP_NAME" \
+          APP_HOSTNAME=$(az containerapp show \
+            --name "$AZURE_CONTAINERAPP_NAME" \
             --resource-group "$AZURE_RESOURCE_GROUP" \
-            --query "defaultHostName" -o tsv)
-          if [[ -z "$APP_HOSTNAME" ]]; then
-            echo "::error::Could not resolve defaultHostName for Web App '${AZURE_WEBAPP_NAME}' in resource group '${AZURE_RESOURCE_GROUP}'."
+            --query "properties.configuration.ingress.fqdn" -o tsv)
+          if [[ -z "$APP_HOSTNAME" || "$APP_HOSTNAME" == "null" ]]; then
+            echo "::error::Could not resolve ingress FQDN for Container App '${AZURE_CONTAINERAPP_NAME}' in resource group '${AZURE_RESOURCE_GROUP}'. Ensure external ingress is enabled."
             exit 1
           fi
           echo "APP_HOSTNAME=${APP_HOSTNAME}" >> "$GITHUB_ENV"
 
-          # Capture currently running container image before deploying changes
-          LINUX_FX=$(az webapp config show \
-            --name "$AZURE_WEBAPP_NAME" \
+          ACTIVE_REVISIONS_MODE=$(az containerapp show \
+            --name "$AZURE_CONTAINERAPP_NAME" \
             --resource-group "$AZURE_RESOURCE_GROUP" \
-            --query "linuxFxVersion" -o tsv || true)
+            --query "properties.configuration.activeRevisionsMode" -o tsv || echo "Single")
+          echo "ACTIVE_REVISIONS_MODE=${ACTIVE_REVISIONS_MODE:-Single}" >> "$GITHUB_ENV"
 
-          CURRENT_IMAGE=""
-          if [[ "$LINUX_FX" == DOCKER\|* ]]; then
-            CURRENT_IMAGE="${LINUX_FX#DOCKER|}"
-          else
-            CUSTOM_IMG=$(az webapp config container show \
-              --name "$AZURE_WEBAPP_NAME" \
-              --resource-group "$AZURE_RESOURCE_GROUP" \
-              --query "[?name=='DOCKER_CUSTOM_IMAGE_NAME'].value | [0]" -o tsv || true)
-            if [[ -n "$CUSTOM_IMG" && "$CUSTOM_IMG" != "null" ]]; then
-              CURRENT_IMAGE="${CUSTOM_IMG#DOCKER|}"
-            fi
-          fi
+          CURRENT_IMAGE=$(az containerapp show \
+            --name "$AZURE_CONTAINERAPP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "properties.template.containers[0].image" -o tsv || true)
 
-          # Check if a :stable tag exists in ACR as a fallback rollback target
           STABLE_IMAGE="${ACR_LOGIN_SERVER}/${IMAGE_NAME}:stable"
           STABLE_EXISTS=$(az acr repository show-tags \
             --name "$ACR_NAME" \
@@ -147,13 +143,15 @@ jobs:
           echo "TARGET_IMAGE=${TARGET_IMAGE}" >> "$GITHUB_ENV"
 
           ROLLBACK_IMAGE=""
-          if [[ -n "$CURRENT_IMAGE" && "$CURRENT_IMAGE" != "$TARGET_IMAGE" ]]; then
+          if [[ -n "$CURRENT_IMAGE" && "$CURRENT_IMAGE" != "null" && "$CURRENT_IMAGE" != "$TARGET_IMAGE" ]]; then
             ROLLBACK_IMAGE="$CURRENT_IMAGE"
           elif [[ "$STABLE_EXISTS" != "0" && "$STABLE_IMAGE" != "$TARGET_IMAGE" ]]; then
             ROLLBACK_IMAGE="$STABLE_IMAGE"
           fi
           echo "ROLLBACK_IMAGE=${ROLLBACK_IMAGE}" >> "$GITHUB_ENV"
 
+          echo "App FQDN: ${APP_HOSTNAME}"
+          echo "Revisions mode: ${ACTIVE_REVISIONS_MODE:-Single}"
           echo "Target image: ${TARGET_IMAGE}"
           echo "Previous stable rollback image: ${ROLLBACK_IMAGE:-<none>}"
 
@@ -167,36 +165,42 @@ jobs:
           docker build -t "$TARGET_IMAGE" .
           docker push "$TARGET_IMAGE"
 
-      - name: Deploy container image to Azure App Service
-        id: deploy_webapp
+      - name: Deploy container image to Azure Container App
+        id: deploy_containerapp
         env:
           AZURE_RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
-          AZURE_WEBAPP_NAME: ${{ secrets.AZURE_WEBAPP_NAME }}
+          AZURE_CONTAINERAPP_NAME: ${{ secrets.AZURE_CONTAINERAPP_NAME }}
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
           set -euo pipefail
-          az webapp config appsettings set \
-            --name "$AZURE_WEBAPP_NAME" \
-            --resource-group "$AZURE_RESOURCE_GROUP" \
-            --settings WEBSITES_PORT="$APP_PORT" \
-            --output none
-
-          CONTAINER_ARGS=(
-            --name "$AZURE_WEBAPP_NAME"
-            --resource-group "$AZURE_RESOURCE_GROUP"
-            --container-image-name "$TARGET_IMAGE"
-            --container-registry-url "https://${ACR_LOGIN_SERVER}"
-          )
           if [[ -n "${ACR_USERNAME:-}" && -n "${ACR_PASSWORD:-}" ]]; then
-            CONTAINER_ARGS+=(
-              --container-registry-user "$ACR_USERNAME"
-              --container-registry-password "$ACR_PASSWORD"
-            )
+            az containerapp registry set \
+              --name "$AZURE_CONTAINERAPP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --server "$ACR_LOGIN_SERVER" \
+              --username "$ACR_USERNAME" \
+              --password "$ACR_PASSWORD" \
+              --output none
           fi
 
-          az webapp config container set "${CONTAINER_ARGS[@]}" --output none
-          az webapp restart --name "$AZURE_WEBAPP_NAME" --resource-group "$AZURE_RESOURCE_GROUP"
+          az containerapp update \
+            --name "$AZURE_CONTAINERAPP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --image "$TARGET_IMAGE" \
+            --output none
+
+          if [[ "${ACTIVE_REVISIONS_MODE:-Single}" == "Multiple" ]]; then
+            NEW_REV=$(az containerapp show \
+              --name "$AZURE_CONTAINERAPP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --query "properties.latestRevisionName" -o tsv)
+            az containerapp ingress traffic set \
+              --name "$AZURE_CONTAINERAPP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --revision-weight "${NEW_REV}=100" \
+              --output none
+          fi
 
       - name: Verify deployment health check
         id: health_check
@@ -228,12 +232,10 @@ jobs:
           exit 1
 
       - name: Roll back to previous stable version
-        if: ${{ failure() && !inputs.rollback_tag && (steps.deploy_webapp.outcome == 'success' || steps.deploy_webapp.outcome == 'failure') }}
+        if: ${{ failure() && !inputs.rollback_tag && (steps.deploy_containerapp.outcome == 'success' || steps.deploy_containerapp.outcome == 'failure') }}
         env:
           AZURE_RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
-          AZURE_WEBAPP_NAME: ${{ secrets.AZURE_WEBAPP_NAME }}
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          AZURE_CONTAINERAPP_NAME: ${{ secrets.AZURE_CONTAINERAPP_NAME }}
         run: |
           set -euo pipefail
           if [[ -z "${ROLLBACK_IMAGE:-}" ]]; then
@@ -243,21 +245,23 @@ jobs:
 
           echo "::warning::Deployment of ${TARGET_IMAGE} failed. Rolling back to ${ROLLBACK_IMAGE}..."
 
-          CONTAINER_ARGS=(
-            --name "$AZURE_WEBAPP_NAME"
-            --resource-group "$AZURE_RESOURCE_GROUP"
-            --container-image-name "$ROLLBACK_IMAGE"
-            --container-registry-url "https://${ACR_LOGIN_SERVER}"
-          )
-          if [[ -n "${ACR_USERNAME:-}" && -n "${ACR_PASSWORD:-}" ]]; then
-            CONTAINER_ARGS+=(
-              --container-registry-user "$ACR_USERNAME"
-              --container-registry-password "$ACR_PASSWORD"
-            )
-          fi
+          az containerapp update \
+            --name "$AZURE_CONTAINERAPP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --image "$ROLLBACK_IMAGE" \
+            --output none
 
-          az webapp config container set "${CONTAINER_ARGS[@]}" --output none
-          az webapp restart --name "$AZURE_WEBAPP_NAME" --resource-group "$AZURE_RESOURCE_GROUP"
+          if [[ "${ACTIVE_REVISIONS_MODE:-Single}" == "Multiple" ]]; then
+            ROLLBACK_REV=$(az containerapp show \
+              --name "$AZURE_CONTAINERAPP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --query "properties.latestRevisionName" -o tsv)
+            az containerapp ingress traffic set \
+              --name "$AZURE_CONTAINERAPP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --revision-weight "${ROLLBACK_REV}=100" \
+              --output none
+          fi
 
           HEALTH_URL="https://${APP_HOSTNAME}/health"
           echo "Waiting for rolled-back container to pass ${HEALTH_URL}..."
